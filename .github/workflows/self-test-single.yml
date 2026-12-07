@@ -1,0 +1,60 @@
+name: Self-Test (single image)
+
+# Exercises the reusable workflow in legacy single-image mode, called by local path so branch changes are tested directly.
+on:
+  push:
+    # main is excluded: ci-cd.yml already runs on push to main and would publish the same ghcr.io/<owner>/<repo> tags concurrently.
+    branches:
+      - "feat/**"
+    paths:
+      - ".github/workflows/**"
+      - "deploy/**"
+      - "app/**"
+      - "Dockerfile"
+      - "compose.yml"
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - ".github/workflows/**"
+      - "deploy/**"
+      - "app/**"
+      - "Dockerfile"
+      - "compose.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: write
+  packages: write
+  security-events: write
+  id-token: write
+  attestations: write
+
+jobs:
+  pipeline:
+    uses: ./.github/workflows/reusable-container-cicd.yml
+    with:
+      app_name: ""
+      registry: "ghcr.io"
+      image_name: ""
+      platforms: "linux/amd64,linux/arm64"
+      dockerfile: "./Dockerfile"
+      context: "."
+      dockerfile_test_target: "test"
+      test_command: ""
+      compose_file: "compose.yml"
+      trivy_severity: "HIGH,CRITICAL"
+      trivy_ignore_unfixed: true
+      trivy_fail_on_findings: true
+      enable_sast: true
+      enable_dast: true
+      dast_port: "8080"
+      require_arch_docs: true
+      enable_deploy: false
+      healthcheck_path: "/healthz"
+    secrets: inherit

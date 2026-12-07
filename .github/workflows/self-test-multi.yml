@@ -1,0 +1,73 @@
+name: Self-Test (multi-image)
+
+# Exercises the reusable workflow in multi-image mode (the `images` input), called by local path so branch changes are tested directly.
+on:
+  push:
+    # main is excluded: ci-cd.yml already runs on push to main and would publish the same ghcr.io/<owner>/<repo> tags concurrently.
+    branches:
+      - "feat/**"
+    paths:
+      - ".github/workflows/**"
+      - "deploy/**"
+      - "examples/multi-image/**"
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - ".github/workflows/**"
+      - "deploy/**"
+      - "examples/multi-image/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: write
+  packages: write
+  security-events: write
+  id-token: write
+  attestations: write
+
+jobs:
+  pipeline:
+    uses: ./.github/workflows/reusable-container-cicd.yml
+    with:
+      app_name: ""
+      registry: "ghcr.io"
+      image_name: ""
+      platforms: "linux/amd64,linux/arm64"
+      images: |
+        [
+          {
+            "name": "api",
+            "dockerfile": "examples/multi-image/api/Dockerfile",
+            "context": "examples/multi-image/api",
+            "test_target": "test",
+            "target": "runtime"
+          },
+          {
+            "name": "web",
+            "dockerfile": "examples/multi-image/web/Dockerfile",
+            "context": "examples/multi-image/web",
+            "test_target": "test",
+            "target": "runtime",
+            "build_args": "API_INTERNAL_URL=http://api:8000",
+            "platforms": "linux/amd64"
+          }
+        ]
+      compose_file: "examples/multi-image/compose.yml"
+      ci_env_file: "examples/multi-image/ci.env"
+      deploy_files: "examples/multi-image/edge/nginx.conf"
+      trivy_severity: "HIGH,CRITICAL"
+      trivy_ignore_unfixed: true
+      trivy_fail_on_findings: true
+      enable_sast: true
+      enable_dast: true
+      dast_port: "8080"
+      require_arch_docs: true
+      enable_deploy: false
+      healthcheck_path: "/healthz"
+    secrets: inherit

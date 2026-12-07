@@ -1,0 +1,12 @@
+# Local development override: build api and web from source instead of pulling published images.
+services:
+  api:
+    build:
+      context: ./api
+      target: runtime
+  web:
+    build:
+      context: ./web
+      target: runtime
+      args:
+        API_INTERNAL_URL: http://api:8000

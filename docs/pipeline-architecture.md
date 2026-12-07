@@ -56,6 +56,8 @@ flowchart TB
 
 The pipeline enforces a **Build Once, Scan Before Push, Promote Immutable Digest** model. The exact same `registry/image@sha256:...` artifact validated in `dev` and `test` is promoted to `prod`—never rebuilt per environment.
 
+Jobs run as `plan → quality → build-and-scan (matrix) → dast → publish (matrix) → collect → deploy`. `plan` normalises the `images` input (a single-image app is a list of one), `build-and-scan` and `publish` fan out one leg per image, and `collect` merges the published digests into one set that the deploy jobs ship. A final aggregate job, `Build, Scan & Publish Image`, keeps the v1 required-check name. Inputs are documented in the [README](../README.md#multi-image-apps); the reasoning is in [ADR-0001](./architecture/adr/0001-multi-image-pipeline.md).
+
 ```mermaid
 flowchart LR
     Trigger["Git Event\nPR / develop / main / v*.*.* / Manual"] --> S1
@@ -71,14 +73,14 @@ flowchart LR
 
     S1 --> S2
 
-    subgraph S2["Stage 2: Build Once, Trivy & DAST Gate"]
+    subgraph S2["Stage 2: Plan, Build Once, Trivy & DAST Gate"]
         direction TB
-        B1["Build Local linux/amd64\nBuildx + GHA Cache"]
-        B2["Trivy Image Scan + SARIF\nGate: Fail on HIGH/CRITICAL"]
-        B2B["OWASP ZAP Baseline DAST\nLive Container Scan + Report Artifact\nGate: Fail on High/Medium"]
-        B3["Multi-Arch Build & Push\nlinux/amd64 + linux/arm64\nOCI SBOM + SLSA Provenance"]
-        B4["Sigstore Attestation\nactions/attest-build-provenance"]
-        B1 --> B2 --> B2B
+        B0["plan\nNormalise images, version, promotion flags"]
+        B1["build-and-scan (matrix, one leg per image)\nBuild Local linux/amd64 + Buildx Cache\nTrivy Image Scan + SARIF\nGate: Fail on HIGH/CRITICAL"]
+        B2B["dast\nOWASP ZAP Baseline\nSingle image: docker run. Multi-image: compose stack\nGate: Fail on High/Medium"]
+        B3["publish (matrix, one leg per image)\nMulti-Arch Build & Push\nlinux/amd64 + linux/arm64\nOCI SBOM + SLSA Provenance\nSigstore Attestation"]
+        B4["collect\nMerge digests into the image-refs set"]
+        B0 --> B1 --> B2B
         B2B -->|"PR Only: Stop (Dry Run)"| PRDone["PR Check Passed"]
         B2B -->|"Branch or Release Tag"| B3 --> B4
     end
@@ -113,7 +115,7 @@ flowchart LR
 
 ## 3. Deployment & Automatic Rollback Sequence
 
-Every environment (`dev`, `test`, `prod`) uses the same idempotent `deploy/deploy.sh` handshake over SSH so failed deployments recover automatically and block promotion to the next stage.
+Every environment (`dev`, `test`, `prod`) uses the same idempotent `deploy/deploy.sh` handshake over SSH so failed deployments recover automatically and block promotion to the next stage. The deployed digests are a **set**: one `KEY=ref` line per image (`IMAGE_REF` for a single-image app, `IMAGE_REF_<NAME>` otherwise), and the whole set deploys or rolls back together. Deploys to one environment are serialised twice: by a workflow concurrency group per environment (newest pending run wins) and by an `flock` on the host.
 
 ```mermaid
 sequenceDiagram
@@ -122,27 +124,31 @@ sequenceDiagram
     participant Host as Homelab Docker Host (SSH)
     participant App as App Container
 
-    GHA->>Host: Copy compose.yml & deploy/deploy.sh via SCP
+    GHA->>Host: Copy compose.yml, deploy_files, .image-refs & deploy/deploy.sh via SCP
     GHA->>Host: docker login (ephemeral token via stdin)
-    GHA->>Host: Run deploy.sh (IMAGE_REF=@sha256, APP_ENV)
-    Host->>Host: Save current .deployed-image as PREVIOUS_IMAGE
-    Host->>Host: Update .env (preserving app secrets)
-    Host->>Reg: docker compose pull (exact immutable @sha256)
+    GHA->>Host: Run deploy.sh (IMAGE_REFS_FILE=.image-refs, APP_ENV)
+    Host->>Host: Validate inputs; take the flock on .deploy.lock (waits up to LOCK_TIMEOUT)
+    Host->>Host: Validate the new set; read .deployed-image as the previous set
+    Host->>Host: Unset every IMAGE_REF* variable (so .env decides, not the shell)
+    Host->>Host: Update .env with every key of the new set (preserving app secrets)
+    Host->>Reg: docker compose pull (exact immutable @sha256 for every image)
     Host->>App: docker compose up -d --remove-orphans --wait
-    alt Container reaches Healthy within timeout
+    alt Every service reaches Healthy within timeout
         App-->>Host: /healthz -> 200 OK
-        Host->>Host: Record new IMAGE_REF in .deployed-image
+        Host->>Host: Record the new set in .deployed-image
         Host-->>GHA: Exit 0 (Healthy)
         GHA->>App: Optional external HTTP smoke test
         GHA-->>GHA: Write Step Summary & unlock next stage
-    else Container crashes or stays Unhealthy
+    else Any service crashes or stays Unhealthy
         App-->>Host: Healthcheck timeout / non-zero
-        Host->>Host: Restore PREVIOUS_IMAGE in .env
-        Host->>App: Rollback: docker compose up -d --wait
+        Host->>Host: Restore every key of the previous set, and APP_VERSION, in .env
+        Host->>App: Rollback: docker compose up -d --wait (all services)
         Host-->>GHA: Exit 1 (Failed + Rolled Back)
         GHA-->>GHA: Halt promotion to next environment
     end
 ```
+
+The header comment of `deploy/deploy.sh` owns the exact rules (ref charset, state-file format, what an invalid state file does); the README summarises them under [Setting Up `dev`, `test`, and `prod` Environments](../README.md#setting-up-dev-test-and-prod-environments).
 
 ---
 

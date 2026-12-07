@@ -1,0 +1,39 @@
+name: Deploy Script Tests
+
+# Unit tests for deploy/deploy.sh, run with GNU sed and with busybox sed.
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+    paths:
+      - "deploy/**"
+      - "scripts/test-deploy.sh"
+      - ".github/workflows/deploy-script-tests.yml"
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - "deploy/**"
+      - "scripts/test-deploy.sh"
+      - ".github/workflows/deploy-script-tests.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-script-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: GNU sed
+        run: bash scripts/test-deploy.sh
+      - name: busybox sed
+        run: docker run --rm -v "$PWD:/w" -w /w bash:5 bash scripts/test-deploy.sh

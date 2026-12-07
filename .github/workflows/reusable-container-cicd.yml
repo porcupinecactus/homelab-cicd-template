@@ -114,7 +114,7 @@ on:
         required: false
         default: true
       dast_port:
-        description: "Container HTTP port exposed for ephemeral OWASP ZAP DAST scanning"
+        description: "Container HTTP port exposed for ephemeral OWASP ZAP DAST scanning. In multi-image mode (images set) it is the host port of the stack's front door."
         type: string
         required: false
         default: "8080"
@@ -128,6 +128,41 @@ on:
         type: boolean
         required: false
         default: false
+      images:
+        description: "Optional JSON array of images to build for a multi-image app. Each object takes: name (required, lowercase letters/digits/hyphens, unique), dockerfile, context, target, test_target, build_args (newline-separated KEY=VALUE), platforms, image. Default empty = single-image mode: one image built from the dockerfile, context, platforms, image_name and dockerfile_test_target inputs, compose placeholder IMAGE_REF. See docs/architecture/adr/0001-multi-image-pipeline.md"
+        type: string
+        required: false
+        default: ""
+      dast_compose_file:
+        description: "Optional Compose override file merged over compose_file when booting the whole stack for DAST (multi-image only; CI-only settings such as dummy secrets). Default empty = compose_file alone."
+        type: string
+        required: false
+        default: ""
+      dast_url:
+        description: "URL ZAP scans when images is set (multi-image only; the front door of the stack). Default empty = http://127.0.0.1:<dast_port>. Ignored in single-image mode."
+        type: string
+        required: false
+        default: ""
+      deploy_files:
+        description: "Newline-separated repo paths shipped to the deploy host next to compose.yml, at their path relative to the compose_file directory (for example an edge proxy config). Default empty = ship only compose_file."
+        type: string
+        required: false
+        default: ""
+      ci_env_file:
+        description: "Optional repo-relative env file passed as --env-file to every docker compose call in CI (compose validation and multi-image DAST), for non-secret dummy values that the compose file requires, such as ${VAR:?}. Default empty = no env file."
+        type: string
+        required: false
+        default: ""
+      deploy_wait_timeout:
+        description: "Seconds the deploy waits for services to become healthy (WAIT_TIMEOUT for deploy/deploy.sh, --wait-timeout for compose). Positive integer. Default 60."
+        type: string
+        required: false
+        default: "60"
+      dast_wait_timeout:
+        description: "Seconds to wait for the DAST target to become ready (compose --wait-timeout in multi-image mode, and the readiness poll in both modes). Positive integer. Default 180."
+        type: string
+        required: false
+        default: "180"
     secrets:
       REGISTRY_USERNAME:
         description: "Registry username (optional when using ghcr.io with default GITHUB_TOKEN)"
@@ -153,13 +188,205 @@ on:
       DEPLOY_PATH:
         description: "Remote directory on the homelab host where compose.yml lives"
         required: false
+      BUILD_SECRETS:
+        description: "Build-time secrets, one id=value per line, mounted with RUN --mount=type=secret,id=<id>. Never recorded in image history or provenance. Every image receives the same set."
+        required: false
 
 jobs:
+  # ============================================================================
+  # Stage 0: Plan (normalise images, compute version & promotion targets)
+  # ============================================================================
+  plan:
+    name: Plan Images & Promotion
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      multi: ${{ steps.plan.outputs.multi }}
+      app_version: ${{ steps.plan.outputs.app_version }}
+      promote_dev: ${{ steps.plan.outputs.promote_dev }}
+      promote_test: ${{ steps.plan.outputs.promote_test }}
+      promote_prod: ${{ steps.plan.outputs.promote_prod }}
+    steps:
+      - name: Normalise images & compute promotion targets
+        id: plan
+        shell: bash
+        env:
+          INPUT_IMAGES: ${{ inputs.images }}
+          INPUT_REGISTRY: ${{ inputs.registry }}
+          INPUT_IMAGE_NAME: ${{ inputs.image_name }}
+          INPUT_DOCKERFILE: ${{ inputs.dockerfile }}
+          INPUT_CONTEXT: ${{ inputs.context }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_TEST_TARGET: ${{ inputs.dockerfile_test_target }}
+          INPUT_TARGET_ENV: ${{ inputs.target_environment }}
+          INPUT_CI_ENV_FILE: ${{ inputs.ci_env_file }}
+          INPUT_DEPLOY_WAIT_TIMEOUT: ${{ inputs.deploy_wait_timeout }}
+          INPUT_DAST_WAIT_TIMEOUT: ${{ inputs.dast_wait_timeout }}
+          INPUT_DEV_ENVIRONMENT: ${{ inputs.dev_environment }}
+          INPUT_TEST_ENVIRONMENT: ${{ inputs.test_environment }}
+          INPUT_PROD_ENVIRONMENT: ${{ inputs.prod_environment }}
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_EVENT: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_SHA_SHORT: ${{ github.sha }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          for TIMEOUT_INPUT in deploy_wait_timeout:"$INPUT_DEPLOY_WAIT_TIMEOUT" dast_wait_timeout:"$INPUT_DAST_WAIT_TIMEOUT"; do
+            [[ "${TIMEOUT_INPUT#*:}" =~ ^[1-9][0-9]*$ ]] || fail "Input '${TIMEOUT_INPUT%%:*}' must be a positive integer number of seconds, got: '${TIMEOUT_INPUT#*:}'"
+          done
+
+          for ENVIRONMENT_INPUT in dev_environment:"$INPUT_DEV_ENVIRONMENT" test_environment:"$INPUT_TEST_ENVIRONMENT" prod_environment:"$INPUT_PROD_ENVIRONMENT"; do
+            [[ "${ENVIRONMENT_INPUT#*:}" =~ ^[A-Za-z0-9._-]+$ ]] || fail "Input '${ENVIRONMENT_INPUT%%:*}' must match ^[A-Za-z0-9._-]+\$, got: '${ENVIRONMENT_INPUT#*:}'"
+          done
+
+          if [ -n "$INPUT_CI_ENV_FILE" ]; then
+            case "$INPUT_CI_ENV_FILE" in
+              /*)
+                fail "Input 'ci_env_file' must be a relative path, got: '${INPUT_CI_ENV_FILE}'"
+                ;;
+            esac
+            case "/${INPUT_CI_ENV_FILE}/" in
+              */../*)
+                fail "Input 'ci_env_file' must not contain '..' segments, got: '${INPUT_CI_ENV_FILE}'"
+                ;;
+            esac
+          fi
+
+          SHORT_SHA="${GITHUB_SHA_SHORT:0:7}"
+
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            [[ "$GITHUB_REF_NAME" =~ ^[A-Za-z0-9._+-]+$ ]] || fail "Tag '${GITHUB_REF_NAME}' cannot be used as APP_VERSION: allowed characters are A-Za-z0-9._+-"
+            APP_VERSION="$GITHUB_REF_NAME"
+          else
+            APP_VERSION="0.0.0-${GITHUB_REF_NAME//[^A-Za-z0-9._-]/-}-${SHORT_SHA}"
+          fi
+
+          PROMOTE_DEV="false"
+          PROMOTE_TEST="false"
+          PROMOTE_PROD="false"
+
+          if [ "$GITHUB_EVENT" = "workflow_dispatch" ] && [ "$INPUT_TARGET_ENV" != "auto" ]; then
+            case "$INPUT_TARGET_ENV" in
+              dev)
+                PROMOTE_DEV="true"
+                ;;
+              test)
+                PROMOTE_DEV="true"
+                PROMOTE_TEST="true"
+                ;;
+              prod)
+                PROMOTE_DEV="true"
+                PROMOTE_TEST="true"
+                PROMOTE_PROD="true"
+                ;;
+              *)
+                echo "Unknown target_environment: $INPUT_TARGET_ENV" >&2
+                exit 1
+                ;;
+            esac
+          elif [ "$GITHUB_EVENT" != "pull_request" ]; then
+            if [ "$GITHUB_REF_TYPE" = "tag" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
+              PROMOTE_DEV="true"
+              PROMOTE_TEST="true"
+              PROMOTE_PROD="true"
+            elif [ "$GITHUB_REF_NAME" = "main" ]; then
+              PROMOTE_DEV="true"
+              PROMOTE_TEST="true"
+            elif [ "$GITHUB_REF_NAME" = "develop" ] || [ "$GITHUB_REF_NAME" = "dev" ]; then
+              PROMOTE_DEV="true"
+            fi
+          fi
+
+          IMAGES_WITHOUT_WHITESPACE="$(printf '%s' "$INPUT_IMAGES" | tr -d '[:space:]')"
+
+          if [ -z "$IMAGES_WITHOUT_WHITESPACE" ]; then
+            MULTI="false"
+            IMAGE_PATH="$(printf '%s' "${INPUT_IMAGE_NAME:-$GITHUB_REPO}" | tr '[:upper:]' '[:lower:]')"
+            MATRIX="$(jq -cn \
+              --arg dockerfile "$INPUT_DOCKERFILE" \
+              --arg context "$INPUT_CONTEXT" \
+              --arg test_target "$INPUT_TEST_TARGET" \
+              --arg platforms "$INPUT_PLATFORMS" \
+              --arg full_image "${INPUT_REGISTRY}/${IMAGE_PATH}" \
+              '[{name: "app", placeholder: "IMAGE_REF", dockerfile: $dockerfile, context: $context, target: "", test_target: $test_target, build_args: "", platforms: $platforms, full_image: $full_image}]')"
+          else
+            MULTI="true"
+            ALLOWED_KEYS='["name","dockerfile","context","target","test_target","build_args","platforms","image"]'
+            NAME_PATTERN='^[a-z0-9]([a-z0-9-]*[a-z0-9])?\z'
+
+            printf '%s' "$INPUT_IMAGES" | jq -e 'type == "array" and length >= 1' >/dev/null 2>&1 \
+              || fail "Input 'images' must be a valid JSON array with at least one entry."
+
+            IMAGE_COUNT="$(printf '%s' "$INPUT_IMAGES" | jq 'length')"
+            for INDEX in $(seq 0 $((IMAGE_COUNT - 1))); do
+              ENTRY="$(printf '%s' "$INPUT_IMAGES" | jq -c --argjson index "$INDEX" '.[$index]')"
+              printf '%s' "$ENTRY" | jq -e 'type == "object"' >/dev/null \
+                || fail "images[${INDEX}] must be a JSON object, got: ${ENTRY}"
+              BAD_KEYS="$(printf '%s' "$ENTRY" | jq -r --argjson allowed "$ALLOWED_KEYS" 'keys - $allowed | join(", ")')"
+              [ -z "$BAD_KEYS" ] \
+                || fail "images[${INDEX}] has unsupported keys: ${BAD_KEYS}. Allowed keys: name, dockerfile, context, target, test_target, build_args, platforms, image."
+              printf '%s' "$ENTRY" | jq -e 'all(.[]; type == "string")' >/dev/null \
+                || fail "images[${INDEX}] values must all be strings, got: ${ENTRY}"
+              NAME="$(printf '%s' "$ENTRY" | jq -r '.name // ""')"
+              [ -n "$NAME" ] || fail "images[${INDEX}] is missing the required key 'name'."
+              printf '%s' "$ENTRY" | jq -e --arg pattern "$NAME_PATTERN" '.name | test($pattern)' >/dev/null \
+                || fail "images[${INDEX}] has invalid name '${NAME}': expected lowercase letters, digits and hyphens, starting and ending with a letter or digit, matching ${NAME_PATTERN}"
+              IMAGE_PATH_INPUT="$(printf '%s' "$ENTRY" | jq -r '.image // ""')"
+              IMAGE_FIRST_SEGMENT="${IMAGE_PATH_INPUT%%/*}"
+              if [[ "$IMAGE_PATH_INPUT" == */* ]] && [[ "$IMAGE_FIRST_SEGMENT" == *.* || "$IMAGE_FIRST_SEGMENT" == *:* || "$IMAGE_FIRST_SEGMENT" == "localhost" ]]; then
+                fail "images[${INDEX}] ('${NAME}') has image '${IMAGE_PATH_INPUT}': \`image\` is the repository path without the registry; set the \`registry\` input."
+              fi
+            done
+
+            DUPLICATE_NAMES="$(printf '%s' "$INPUT_IMAGES" | jq -r '[.[].name] | group_by(.) | map(select(length > 1) | .[0]) | join(", ")')"
+            [ -z "$DUPLICATE_NAMES" ] || fail "images contains duplicate names: ${DUPLICATE_NAMES}"
+
+            MATRIX="$(printf '%s' "$INPUT_IMAGES" | jq -c \
+              --arg registry "$INPUT_REGISTRY" \
+              --arg repo "$GITHUB_REPO" \
+              --arg dockerfile "$INPUT_DOCKERFILE" \
+              --arg platforms "$INPUT_PLATFORMS" \
+              'def orelse($fallback): if (. // "") == "" then $fallback else . end;
+               map(. as $entry | {
+                 name: .name,
+                 placeholder: ("IMAGE_REF_" + (.name | ascii_upcase | gsub("-"; "_"))),
+                 dockerfile: (.dockerfile | orelse("./Dockerfile")),
+                 context: (.context | orelse(".")),
+                 target: (.target // ""),
+                 test_target: (.test_target // ""),
+                 build_args: (.build_args // ""),
+                 platforms: (.platforms | orelse($platforms)),
+                 full_image: ($registry + "/" + ((.image | orelse($repo + "-" + $entry.name)) | ascii_downcase))
+               })')"
+
+            DUPLICATE_IMAGES="$(printf '%s' "$MATRIX" | jq -r 'group_by(.full_image) | map(select(length > 1) | (map(.name) | join(", ")) + " all resolve to " + .[0].full_image) | join("; ")')"
+            [ -z "$DUPLICATE_IMAGES" ] || fail "images entries must resolve to distinct images (compared in lowercase); these images collide: ${DUPLICATE_IMAGES}"
+          fi
+
+          echo "Planned images (multi=${MULTI}): ${MATRIX}"
+
+          {
+            echo "matrix=${MATRIX}"
+            echo "multi=${MULTI}"
+            echo "app_version=${APP_VERSION}"
+            echo "promote_dev=${PROMOTE_DEV}"
+            echo "promote_test=${PROMOTE_TEST}"
+            echo "promote_prod=${PROMOTE_PROD}"
+          } >> "$GITHUB_OUTPUT"
+
   # ============================================================================
   # Stage 1: Quality, Security Misconfig/Secret Scan, Lint & Unit Tests
   # ============================================================================
   quality-and-lint:
     name: Quality, Lint & Tests
+    needs: [plan]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -242,39 +469,117 @@ jobs:
           echo "::error::Semgrep SAST found High or Medium source code vulnerabilities. Review the logs or GitHub Security tab."
           exit 1
 
-      - name: Lint Dockerfile with Hadolint
-        uses: hadolint/hadolint-action@v3.5.0
-        with:
-          dockerfile: ${{ inputs.dockerfile }}
-          failure-threshold: error
+      - name: Validate ci_env_file
+        if: inputs.ci_env_file != ''
+        shell: bash
+        env:
+          CI_ENV_FILE: ${{ inputs.ci_env_file }}
+        run: |
+          if [ ! -f "$CI_ENV_FILE" ]; then
+            echo "::error::ci_env_file '${CI_ENV_FILE}' does not exist in the repository."
+            exit 1
+          fi
+
+      - name: Validate deploy inputs
+        if: needs.plan.outputs.multi == 'true' || inputs.deploy_files != ''
+        shell: bash
+        env:
+          MULTI: ${{ needs.plan.outputs.multi }}
+          ENABLE_DEPLOY: ${{ inputs.enable_deploy }}
+          DEPLOY_FILES: ${{ inputs.deploy_files }}
+          COMPOSE_FILE: ${{ inputs.compose_file }}
+        run: |
+          # Build-only multi-image repos (enable_deploy: false) need no deploy.sh.
+          if [ "$MULTI" = "true" ] && [ "$ENABLE_DEPLOY" = "true" ]; then
+            if [ ! -f "deploy/deploy.sh" ] || ! grep -q 'IMAGE_REFS_FILE' "deploy/deploy.sh"; then
+              echo "::error::Multi-image deploy needs deploy/deploy.sh from homelab-cicd-template v1.1.0 or later (supports IMAGE_REFS_FILE)"
+              exit 1
+            fi
+          fi
+
+          COMPOSE_DIR="$(dirname "$COMPOSE_FILE")"
+          COMPOSE_DIR="${COMPOSE_DIR#./}"
+          COMPOSE_FILE_NAME="$(basename "$COMPOSE_FILE")"
+          while IFS= read -r DEPLOY_FILE_LINE || [ -n "$DEPLOY_FILE_LINE" ]; do
+            DEPLOY_FILE="$(printf '%s' "$DEPLOY_FILE_LINE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            DEPLOY_FILE="${DEPLOY_FILE#./}"
+            if [ -z "$DEPLOY_FILE" ]; then
+              continue
+            fi
+            case "$DEPLOY_FILE" in
+              /*|*\'*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must be a relative path without quotes."
+                exit 1
+                ;;
+            esac
+            case "/${DEPLOY_FILE}/" in
+              */../*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must not contain '..' segments."
+                exit 1
+                ;;
+              *//*|*/./*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must be a canonical path (no empty or '.' segments)."
+                exit 1
+                ;;
+            esac
+            if [ ! -f "$DEPLOY_FILE" ]; then
+              echo "::error::deploy_files entry '${DEPLOY_FILE}' does not exist in the repository."
+              exit 1
+            fi
+            if [ "$COMPOSE_DIR" != "." ] && [[ "$DEPLOY_FILE" != "${COMPOSE_DIR}/"* ]]; then
+              echo "::error::deploy_files entry '${DEPLOY_FILE}' must be inside the compose file directory '${COMPOSE_DIR}'."
+              exit 1
+            fi
+            if [ "$COMPOSE_DIR" = "." ]; then
+              RELATIVE_PATH="$DEPLOY_FILE"
+            else
+              RELATIVE_PATH="${DEPLOY_FILE#"${COMPOSE_DIR}/"}"
+            fi
+            case "$RELATIVE_PATH" in
+              .env|.deployed-image|.image-refs|.deploy.lock|deploy.sh|compose.yml|"$COMPOSE_FILE_NAME")
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' targets '${RELATIVE_PATH}', which the deploy manages itself (.env, .deployed-image, .image-refs, .deploy.lock, deploy.sh and the compose file); choose another path."
+                exit 1
+                ;;
+            esac
+          done <<< "$DEPLOY_FILES"
 
       - name: Validate Docker Compose file
         if: inputs.compose_file != ''
         shell: bash
         env:
           COMPOSE_FILE_PATH: ${{ inputs.compose_file }}
+          CI_ENV_FILE: ${{ inputs.ci_env_file }}
+          DAST_COMPOSE_FILE_PATH: ${{ inputs.dast_compose_file }}
+          MATRIX_JSON: ${{ needs.plan.outputs.matrix }}
         run: |
           if [ -f "$COMPOSE_FILE_PATH" ]; then
-            IMAGE_REF="validation/local:ci" docker compose -f "$COMPOSE_FILE_PATH" config -q
-            echo "Docker Compose file '$COMPOSE_FILE_PATH' is valid."
+            while read -r PLACEHOLDER IMAGE_NAME; do
+              export "${PLACEHOLDER}=validation/${IMAGE_NAME}:ci"
+            done < <(jq -r '.[] | "\(.placeholder) \(.name)"' <<<"$MATRIX_JSON")
+            COMPOSE_ARGS=()
+            if [ -n "$CI_ENV_FILE" ]; then
+              COMPOSE_ARGS+=(--env-file "$CI_ENV_FILE")
+            fi
+            COMPOSE_ARGS+=(-f "$COMPOSE_FILE_PATH")
+            if [ -n "$DAST_COMPOSE_FILE_PATH" ]; then
+              if [ ! -f "$DAST_COMPOSE_FILE_PATH" ]; then
+                echo "::error::dast_compose_file '${DAST_COMPOSE_FILE_PATH}' does not exist."
+                exit 1
+              fi
+              COMPOSE_ARGS+=(-f "$DAST_COMPOSE_FILE_PATH")
+            fi
+            docker compose "${COMPOSE_ARGS[@]}" config -q
+            echo "Docker Compose validation passed for: ${COMPOSE_ARGS[*]}"
+
+            CONFIG_IMAGES="$(docker compose "${COMPOSE_ARGS[@]}" --profile '*' config --images)"
+            while read -r PLACEHOLDER IMAGE_NAME; do
+              if ! grep -Fxq "validation/${IMAGE_NAME}:ci" <<<"$CONFIG_IMAGES"; then
+                echo "::warning::Placeholder ${PLACEHOLDER} (image '${IMAGE_NAME}') is never read by the compose file, so the deploy will not use the built image. Reference \${${PLACEHOLDER}} in an image: field, or ignore this if the image is build-only."
+              fi
+            done < <(jq -r '.[] | "\(.placeholder) \(.name)"' <<<"$MATRIX_JSON")
           else
             echo "No compose file found at '$COMPOSE_FILE_PATH'; skipping compose validation."
           fi
-
-      - name: Set up Docker Buildx (for containerized test target)
-        if: inputs.dockerfile_test_target != ''
-        uses: docker/setup-buildx-action@v4
-
-      - name: Run containerized test target
-        if: inputs.dockerfile_test_target != ''
-        uses: docker/build-push-action@v7
-        with:
-          context: ${{ inputs.context }}
-          file: ${{ inputs.dockerfile }}
-          target: ${{ inputs.dockerfile_test_target }}
-          push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Run custom runner test command
         if: inputs.test_command != ''
@@ -284,123 +589,86 @@ jobs:
         run: bash -euo pipefail -c "$TEST_COMMAND"
 
   # ============================================================================
-  # Stage 2: Build Once, Vulnerability Gate (Trivy), Multi-Arch Push & Attest
+  # Stage 2: Build Once (per image), Lint, Test & Vulnerability Gate (Trivy)
   # ============================================================================
   build-and-scan:
-    name: Build, Scan & Publish Image
-    needs: [quality-and-lint]
+    name: Build & Scan Image (${{ matrix.name }})
+    needs: [plan, quality-and-lint]
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     permissions:
       contents: read
-      packages: write
+      packages: read
       security-events: write
-      id-token: write
-      attestations: write
-    outputs:
-      image_name: ${{ steps.vars.outputs.full_image_name }}
-      image_digest: ${{ steps.push.outputs.digest }}
-      image_ref: ${{ steps.vars.outputs.full_image_name }}@${{ steps.push.outputs.digest }}
-      app_version: ${{ steps.vars.outputs.app_version }}
-      promote_dev: ${{ steps.vars.outputs.promote_dev }}
-      promote_test: ${{ steps.vars.outputs.promote_test }}
-      promote_prod: ${{ steps.vars.outputs.promote_prod }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Compute image metadata & promotion targets
-        id: vars
+      - name: Lint Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: ${{ matrix.dockerfile }}
+          failure-threshold: error
+
+      - name: Detect registry credentials
+        id: registry_credentials
         shell: bash
         env:
           INPUT_REGISTRY: ${{ inputs.registry }}
-          INPUT_IMAGE_NAME: ${{ inputs.image_name }}
-          INPUT_APP_NAME: ${{ inputs.app_name }}
-          INPUT_TARGET_ENV: ${{ inputs.target_environment }}
-          GITHUB_REPO: ${{ github.repository }}
-          GITHUB_EVENT: ${{ github.event_name }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          GITHUB_REF_TYPE: ${{ github.ref_type }}
-          GITHUB_SHA_SHORT: ${{ github.sha }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
         run: |
-          IMAGE_PATH="${INPUT_IMAGE_NAME:-$GITHUB_REPO}"
-          IMAGE_PATH="$(echo "$IMAGE_PATH" | tr '[:upper:]' '[:lower:]')"
-          FULL_IMAGE="${INPUT_REGISTRY}/${IMAGE_PATH}"
-          SHORT_SHA="${GITHUB_SHA_SHORT:0:7}"
-
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            APP_VERSION="$GITHUB_REF_NAME"
+          if [ "$INPUT_REGISTRY" = "ghcr.io" ] || [ -n "$REGISTRY_PASSWORD" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
           else
-            APP_VERSION="0.0.0-${GITHUB_REF_NAME//\//-}-${SHORT_SHA}"
+            echo "available=false" >> "$GITHUB_OUTPUT"
           fi
 
-          PROMOTE_DEV="false"
-          PROMOTE_TEST="false"
-          PROMOTE_PROD="false"
-
-          if [ "$GITHUB_EVENT" = "workflow_dispatch" ] && [ "$INPUT_TARGET_ENV" != "auto" ]; then
-            case "$INPUT_TARGET_ENV" in
-              dev)
-                PROMOTE_DEV="true"
-                ;;
-              test)
-                PROMOTE_DEV="true"
-                PROMOTE_TEST="true"
-                ;;
-              prod)
-                PROMOTE_DEV="true"
-                PROMOTE_TEST="true"
-                PROMOTE_PROD="true"
-                ;;
-              *)
-                echo "Unknown target_environment: $INPUT_TARGET_ENV" >&2
-                exit 1
-                ;;
-            esac
-          elif [ "$GITHUB_EVENT" != "pull_request" ]; then
-            if [ "$GITHUB_REF_TYPE" = "tag" ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
-              PROMOTE_DEV="true"
-              PROMOTE_TEST="true"
-              PROMOTE_PROD="true"
-            elif [ "$GITHUB_REF_NAME" = "main" ]; then
-              PROMOTE_DEV="true"
-              PROMOTE_TEST="true"
-            elif [ "$GITHUB_REF_NAME" = "develop" ] || [ "$GITHUB_REF_NAME" = "dev" ]; then
-              PROMOTE_DEV="true"
-            fi
-          fi
-
-          {
-            echo "full_image_name=${FULL_IMAGE}"
-            echo "app_version=${APP_VERSION}"
-            echo "promote_dev=${PROMOTE_DEV}"
-            echo "promote_test=${PROMOTE_TEST}"
-            echo "promote_prod=${PROMOTE_PROD}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Set up QEMU (for multi-arch builds)
-        uses: docker/setup-qemu-action@v4
+      - name: Log in to container registry
+        if: steps.registry_credentials.outputs.available == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || github.token }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      - name: Run containerized test target
+        if: matrix.test_target != ''
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.test_target }}
+          push: false
+          secrets: ${{ secrets.BUILD_SECRETS }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
       - name: Build local linux/amd64 image for pre-push security scan
         uses: docker/build-push-action@v7
         with:
-          context: ${{ inputs.context }}
-          file: ${{ inputs.dockerfile }}
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
           platforms: linux/amd64
           load: true
           push: false
-          tags: local-scan:ci
+          tags: local-scan/${{ matrix.name }}:ci
           build-args: |
-            APP_VERSION=${{ steps.vars.outputs.app_version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            APP_VERSION=${{ needs.plan.outputs.app_version }}
+            ${{ matrix.build_args }}
+          secrets: ${{ secrets.BUILD_SECRETS }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
       - name: Scan built container image with Trivy (SARIF)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: "local-scan:ci"
+          image-ref: "local-scan/${{ matrix.name }}:ci"
           format: "sarif"
           output: "trivy-results.sarif"
           severity: ${{ inputs.trivy_severity }}
@@ -412,21 +680,102 @@ jobs:
         continue-on-error: true
         with:
           sarif_file: "trivy-results.sarif"
+          category: "trivy-${{ matrix.name }}"
 
       - name: Enforce Trivy vulnerability gate
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: "local-scan:ci"
+          image-ref: "local-scan/${{ matrix.name }}:ci"
           format: "table"
           severity: ${{ inputs.trivy_severity }}
           ignore-unfixed: ${{ inputs.trivy_ignore_unfixed }}
           exit-code: ${{ inputs.trivy_fail_on_findings && '1' || '0' }}
 
-      - name: Run automated DAST pen test against live container (OWASP ZAP Baseline)
+      - name: Save scanned image for DAST
         if: inputs.enable_dast
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+        run: |
+          docker save --output "scan-image-${IMAGE_NAME}.tar" "local-scan/${IMAGE_NAME}:ci"
+          IMAGE_BYTES="$(stat -c %s "scan-image-${IMAGE_NAME}.tar")"
+          echo "Scan image ${IMAGE_NAME}: $((IMAGE_BYTES / 1048576)) MiB" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scanned image artifact
+        if: inputs.enable_dast
+        uses: actions/upload-artifact@v7
+        with:
+          name: scan-image-${{ matrix.name }}
+          path: scan-image-${{ matrix.name }}.tar
+          retention-days: 1
+          overwrite: true
+
+  # ============================================================================
+  # Stage 3: DAST (OWASP ZAP Baseline) against the scanned image(s), pre-push
+  # ============================================================================
+  dast:
+    name: DAST (OWASP ZAP Baseline)
+    needs: [plan, build-and-scan]
+    if: inputs.enable_dast
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      high: ${{ steps.zap_baseline.outputs.high }}
+      medium: ${{ steps.zap_baseline.outputs.medium }}
+      low: ${{ steps.zap_baseline.outputs.low }}
+      info: ${{ steps.zap_baseline.outputs.info }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Detect registry credentials
+        id: registry_credentials
+        shell: bash
+        env:
+          INPUT_REGISTRY: ${{ inputs.registry }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          if [ "$INPUT_REGISTRY" = "ghcr.io" ] || [ -n "$REGISTRY_PASSWORD" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to container registry
+        if: steps.registry_credentials.outputs.available == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || github.token }}
+
+      - name: Download scanned image artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: scan-image-*
+          path: scan-images
+          merge-multiple: true
+
+      - name: Load scanned images into Docker
+        shell: bash
+        run: |
+          for IMAGE_TAR in scan-images/*.tar; do
+            docker load --input "$IMAGE_TAR"
+          done
+
+      - name: Run automated DAST pen test against live container (OWASP ZAP Baseline)
         id: zap_baseline
         shell: bash
         env:
+          MULTI: ${{ needs.plan.outputs.multi }}
+          MATRIX_JSON: ${{ needs.plan.outputs.matrix }}
+          COMPOSE_FILE: ${{ inputs.compose_file }}
+          DAST_COMPOSE_FILE: ${{ inputs.dast_compose_file }}
+          CI_ENV_FILE: ${{ inputs.ci_env_file }}
+          DAST_WAIT_TIMEOUT: ${{ inputs.dast_wait_timeout }}
+          DAST_URL: ${{ inputs.dast_url }}
           DAST_PORT: ${{ inputs.dast_port }}
           HEALTHCHECK_PATH: ${{ inputs.healthcheck_path }}
           ZAP_RULES_FILE: ${{ inputs.dast_rules_file }}
@@ -435,34 +784,71 @@ jobs:
           mkdir -p zap-reports
           chmod 777 zap-reports
 
+          if [ "$MULTI" = "true" ] && { [ -z "$COMPOSE_FILE" ] || [ ! -f "$COMPOSE_FILE" ]; }; then
+            echo "::error::Multi-image DAST boots the stack from compose_file; set it or set enable_dast: false"
+            exit 1
+          fi
+
+          COMPOSE_ARGS=()
+          if [ -n "$CI_ENV_FILE" ]; then
+            COMPOSE_ARGS+=(--env-file "$CI_ENV_FILE")
+          fi
+          COMPOSE_ARGS+=(-f "$COMPOSE_FILE")
+          if [ -n "$DAST_COMPOSE_FILE" ]; then
+            COMPOSE_ARGS+=(-f "$DAST_COMPOSE_FILE")
+          fi
+
+          compose_dast() {
+            docker compose -p dast "${COMPOSE_ARGS[@]}" "$@"
+          }
+
           cleanup() {
-            docker rm -f dast-target >/dev/null 2>&1 || true
+            STATUS=$?
+            if [ "$MULTI" = "true" ]; then
+              if [ "$STATUS" -ne 0 ]; then
+                compose_dast logs --no-color --tail 200 || true
+              fi
+              compose_dast down -v >/dev/null 2>&1 || true
+            else
+              docker rm -f dast-target >/dev/null 2>&1 || true
+            fi
           }
           trap cleanup EXIT
 
-          docker run -d --name dast-target \
-            --read-only --tmpfs /tmp \
-            --cap-drop ALL \
-            --security-opt no-new-privileges:true \
-            -e APP_ENV=ci-dast \
-            -p "127.0.0.1:${DAST_PORT}:${DAST_PORT}" \
-            local-scan:ci
+          if [ "$MULTI" = "true" ]; then
+            DAST_TARGET="${DAST_URL:-http://127.0.0.1:${DAST_PORT}}"
+            while read -r PLACEHOLDER IMAGE_NAME; do
+              export "${PLACEHOLDER}=local-scan/${IMAGE_NAME}:ci"
+            done < <(jq -r '.[] | "\(.placeholder) \(.name)"' <<<"$MATRIX_JSON")
+            compose_dast up -d --wait --wait-timeout "$DAST_WAIT_TIMEOUT"
+          else
+            DAST_TARGET="http://127.0.0.1:${DAST_PORT}"
+            docker run -d --name dast-target \
+              --read-only --tmpfs /tmp \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              -e APP_ENV=ci-dast \
+              -p "127.0.0.1:${DAST_PORT}:${DAST_PORT}" \
+              local-scan/app:ci
+          fi
 
-          echo "Waiting for container health at http://127.0.0.1:${DAST_PORT}${HEALTHCHECK_PATH}..."
-          for i in $(seq 1 30); do
-            if curl -fsS "http://127.0.0.1:${DAST_PORT}${HEALTHCHECK_PATH}" >/dev/null 2>&1; then
-              echo "Container is ready for DAST scan."
+          echo "Waiting for health at ${DAST_TARGET%/}${HEALTHCHECK_PATH}..."
+          for i in $(seq 1 "$DAST_WAIT_TIMEOUT"); do
+            if curl -fsS "${DAST_TARGET%/}${HEALTHCHECK_PATH}" >/dev/null 2>&1; then
+              echo "Target is ready for DAST scan."
               break
             fi
-            if [ "$i" -eq 30 ]; then
-              echo "::error::Container did not become ready for DAST scan."
-              docker logs dast-target || true
+            if [ "$i" -eq "$DAST_WAIT_TIMEOUT" ]; then
+              echo "::error::Target did not become ready for DAST scan."
+              if [ "$MULTI" != "true" ]; then
+                docker logs dast-target || true
+              fi
               exit 1
             fi
             sleep 1
           done
 
-          ZAP_ARGS=(-t "http://127.0.0.1:${DAST_PORT}" -r zap-baseline-report.html -w zap-baseline-report.md -J zap-baseline-report.json -I)
+          ZAP_ARGS=(-t "$DAST_TARGET" -r zap-baseline-report.html -w zap-baseline-report.md -J zap-baseline-report.json -I)
           if [ -f "$ZAP_RULES_FILE" ]; then
             cp "$ZAP_RULES_FILE" zap-reports/rules.tsv
             ZAP_ARGS+=(-c rules.tsv)
@@ -510,15 +896,16 @@ jobs:
           echo "info=${INFO}" >> "$GITHUB_OUTPUT"
 
       - name: Upload OWASP ZAP Baseline pen-test report artifact
-        if: always() && inputs.enable_dast && hashFiles('zap-reports/zap-baseline-report.*') != ''
+        if: always() && hashFiles('zap-reports/zap-baseline-report.*') != ''
         uses: actions/upload-artifact@v7
         with:
           name: owasp-zap-baseline-report
           path: zap-reports/zap-baseline-report.*
           retention-days: 30
+          overwrite: true
 
       - name: Enforce OWASP ZAP DAST gate (Fail on High/Medium)
-        if: inputs.enable_dast && (steps.zap_baseline.outputs.high != '0' || steps.zap_baseline.outputs.medium != '0')
+        if: steps.zap_baseline.outputs.high != '0' || steps.zap_baseline.outputs.medium != '0'
         shell: bash
         env:
           ZAP_HIGH: ${{ steps.zap_baseline.outputs.high }}
@@ -527,11 +914,41 @@ jobs:
           echo "::error::OWASP ZAP Baseline found High (${ZAP_HIGH}) or Medium (${ZAP_MEDIUM}) vulnerabilities. Download the 'owasp-zap-baseline-report' artifact to inspect findings."
           exit 1
 
+  # ============================================================================
+  # Stage 4: Publish (per image): Multi-Arch Push, SBOM, Provenance & Attest
+  # ============================================================================
+  publish:
+    name: Publish Image (${{ matrix.name }})
+    needs: [plan, build-and-scan, dast]
+    if: >-
+      !cancelled() &&
+      github.event_name != 'pull_request' &&
+      needs.build-and-scan.result == 'success' &&
+      (needs.dast.result == 'success' || (needs.dast.result == 'skipped' && !inputs.enable_dast))
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU (for multi-arch builds)
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
       - name: Extract Docker metadata (tags & OCI labels)
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ steps.vars.outputs.full_image_name }}
+          images: ${{ matrix.full_image }}
           tags: |
             type=ref,event=branch
             type=ref,event=pr
@@ -541,7 +958,6 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Log in to container registry
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           registry: ${{ inputs.registry }}
@@ -550,17 +966,17 @@ jobs:
 
       - name: Build & push multi-arch image with SBOM and Provenance
         id: push
-        if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v7
         with:
-          context: ${{ inputs.context }}
-          file: ${{ inputs.dockerfile }}
-          platforms: ${{ inputs.platforms }}
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: ${{ matrix.platforms }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            APP_VERSION=${{ steps.vars.outputs.app_version }}
+            APP_VERSION=${{ needs.plan.outputs.app_version }}
             SEC_BUILD_SHA=${{ github.sha }}
             SEC_EVAL_TIMESTAMP=CI Run #${{ github.run_id }}
             SEC_TESTS_STATE=pass
@@ -572,52 +988,179 @@ jobs:
             SEC_TRIVY_STATE=pass
             SEC_TRIVY_STATUS=Trivy FS + Image: 0 Critical / 0 High
             SEC_ZAP_STATE=${{ inputs.enable_dast && 'pass' || 'info' }}
-            SEC_ZAP_STATUS=${{ inputs.enable_dast && format('OWASP ZAP Baseline: {0}H / {1}M / {2}L / {3}I', steps.zap_baseline.outputs.high, steps.zap_baseline.outputs.medium, steps.zap_baseline.outputs.low, steps.zap_baseline.outputs.info) || 'Disabled for non-HTTP app' }}
+            SEC_ZAP_STATUS=${{ inputs.enable_dast && format('OWASP ZAP Baseline: {0}H / {1}M / {2}L / {3}I', needs.dast.outputs.high, needs.dast.outputs.medium, needs.dast.outputs.low, needs.dast.outputs.info) || 'Disabled for non-HTTP app' }}
+            ${{ matrix.build_args }}
           sbom: true
           provenance: mode=max
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          secrets: ${{ secrets.BUILD_SECRETS }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
       - name: Generate signed build provenance attestation
-        if: github.event_name != 'pull_request' && steps.push.outputs.digest != ''
+        if: steps.push.outputs.digest != ''
         uses: actions/attest-build-provenance@v4.2.2
         continue-on-error: true
         with:
-          subject-name: ${{ steps.vars.outputs.full_image_name }}
+          subject-name: ${{ matrix.full_image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: ${{ inputs.registry == 'ghcr.io' }}
+
+      - name: Record immutable image reference
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ matrix.name }}
+          PLACEHOLDER: ${{ matrix.placeholder }}
+          FULL_IMAGE: ${{ matrix.full_image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          if [ -z "$DIGEST" ]; then
+            echo "::error::Image '${IMAGE_NAME}' was pushed without a digest output; cannot record an immutable reference."
+            exit 1
+          fi
+          printf '%s=%s@%s\n' "$PLACEHOLDER" "$FULL_IMAGE" "$DIGEST" > "image-ref-${IMAGE_NAME}.txt"
+
+      - name: Upload image reference artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-ref-${{ matrix.name }}
+          path: image-ref-${{ matrix.name }}.txt
+          retention-days: 1
+          overwrite: true
 
       - name: Write build summary
         shell: bash
         env:
-          FULL_IMAGE: ${{ steps.vars.outputs.full_image_name }}
+          IMAGE_NAME: ${{ matrix.name }}
+          FULL_IMAGE: ${{ matrix.full_image }}
           DIGEST: ${{ steps.push.outputs.digest }}
-          PLATFORMS: ${{ inputs.platforms }}
-          APP_VERSION: ${{ steps.vars.outputs.app_version }}
-          EVENT_NAME: ${{ github.event_name }}
+          PLATFORMS: ${{ matrix.platforms }}
+          APP_VERSION: ${{ needs.plan.outputs.app_version }}
         run: |
           {
-            echo "## Container Build & Security Gate"
+            echo "## Container Build & Security Gate (${IMAGE_NAME})"
             echo "- **Version:** \`${APP_VERSION}\`"
             echo "- **Platforms:** \`${PLATFORMS}\`"
-            if [ "$EVENT_NAME" = "pull_request" ]; then
-              echo "- **Status:** PR build & Trivy security gate passed (image not pushed)."
-            else
-              echo "- **Immutable Image Ref:** \`${FULL_IMAGE}@${DIGEST}\`"
-            fi
+            echo "- **Immutable Image Ref:** \`${FULL_IMAGE}@${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ============================================================================
-  # Stage 3: Deploy to DEV (auto on develop / main / v* tags)
+  # Stage 5: Collect immutable digests from every published image
+  # ============================================================================
+  collect:
+    name: Collect Image Digests
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      image_refs: ${{ steps.collect.outputs.image_refs }}
+      image_ref: ${{ steps.collect.outputs.image_ref }}
+    steps:
+      - name: Download image reference artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: image-ref-*
+          path: image-ref-parts
+          merge-multiple: true
+
+      - name: Merge image references
+        id: collect
+        shell: bash
+        env:
+          MATRIX_JSON: ${{ needs.plan.outputs.matrix }}
+        run: |
+          cat image-ref-parts/*.txt | sed '/^[[:space:]]*$/d' | sort > image-refs.txt
+
+          EXPECTED_COUNT="$(jq 'length' <<<"$MATRIX_JSON")"
+          ACTUAL_COUNT="$(wc -l < image-refs.txt | tr -d '[:space:]')"
+          if [ "$ACTUAL_COUNT" != "$EXPECTED_COUNT" ]; then
+            echo "::error::Expected ${EXPECTED_COUNT} image reference(s) but collected ${ACTUAL_COUNT}."
+            cat image-refs.txt
+            exit 1
+          fi
+
+          FIRST_LINE="$(head -n 1 image-refs.txt)"
+          FIRST_REF="${FIRST_LINE#*=}"
+
+          {
+            echo "image_refs<<IMAGE_REFS_EOF"
+            cat image-refs.txt
+            echo "IMAGE_REFS_EOF"
+            echo "image_ref=${FIRST_REF}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Immutable Image References"
+            echo "| Placeholder | Image@Digest |"
+            echo "| :--- | :--- |"
+            while IFS= read -r REF_LINE; do
+              echo "| \`${REF_LINE%%=*}\` | \`${REF_LINE#*=}\` |"
+            done < image-refs.txt
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================================
+  # Final gate: one stable check name (the pre-split "Build, Scan & Publish Image")
+  # ============================================================================
+  build-gate:
+    name: Build, Scan & Publish Image
+    needs: [plan, build-and-scan, dast, publish, collect]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Verify every build, scan and publish gate passed
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ENABLE_DAST: ${{ inputs.enable_dast }}
+          MULTI: ${{ needs.plan.outputs.multi }}
+          APP_VERSION: ${{ needs.plan.outputs.app_version }}
+          PLATFORMS: ${{ inputs.platforms }}
+          BUILD_RESULT: ${{ needs.build-and-scan.result }}
+          DAST_RESULT: ${{ needs.dast.result }}
+          COLLECT_RESULT: ${{ needs.collect.result }}
+        run: |
+          if [ "$BUILD_RESULT" != "success" ]; then
+            echo "::error::Build & Scan Image finished with result '${BUILD_RESULT}', expected 'success'."
+            exit 1
+          fi
+
+          if [ "$DAST_RESULT" != "success" ] && { [ "$DAST_RESULT" != "skipped" ] || [ "$ENABLE_DAST" = "true" ]; }; then
+            echo "::error::DAST finished with result '${DAST_RESULT}' (enable_dast=${ENABLE_DAST}); expected 'success', or 'skipped' only when enable_dast is false."
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" != "pull_request" ] && [ "$COLLECT_RESULT" != "success" ]; then
+            echo "::error::Collect Image Digests finished with result '${COLLECT_RESULT}', expected 'success' on a ${EVENT_NAME} event."
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$MULTI" != "true" ]; then
+            {
+              echo "## Container Build & Security Gate"
+              echo "- **Version:** \`${APP_VERSION}\`"
+              echo "- **Platforms:** \`${PLATFORMS}\`"
+              echo "- **Status:** PR build & Trivy security gate passed (image not pushed)."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # ============================================================================
+  # Stage 6: Deploy to DEV (auto on develop / main / v* tags)
   # ============================================================================
   deploy-dev:
     name: Deploy to Dev
-    needs: [build-and-scan]
+    needs: [plan, collect]
     if: >-
       inputs.enable_deploy &&
       github.event_name != 'pull_request' &&
-      needs.build-and-scan.outputs.promote_dev == 'true'
+      needs.plan.outputs.promote_dev == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-${{ github.repository }}-${{ inputs.dev_environment }}
+      cancel-in-progress: false
     environment:
       name: ${{ inputs.dev_environment }}
       url: ${{ vars.APP_URL }}
@@ -631,8 +1174,12 @@ jobs:
         shell: bash
         env:
           TARGET_ENV: ${{ inputs.dev_environment }}
-          IMAGE_REF: ${{ needs.build-and-scan.outputs.image_ref }}
-          APP_VERSION: ${{ needs.build-and-scan.outputs.app_version }}
+          IMAGE_REFS: ${{ needs.collect.outputs.image_refs }}
+          IMAGE_REF: ${{ needs.collect.outputs.image_ref }}
+          APP_VERSION: ${{ needs.plan.outputs.app_version }}
+          MULTI: ${{ needs.plan.outputs.multi }}
+          DEPLOY_FILES: ${{ inputs.deploy_files }}
+          DEPLOY_WAIT_TIMEOUT: ${{ inputs.deploy_wait_timeout }}
           REGISTRY: ${{ inputs.registry }}
           REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME || github.actor }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD || github.token }}
@@ -652,6 +1199,84 @@ jobs:
             exit 0
           fi
 
+          case "$DEPLOY_PATH" in
+            *\'*|[!/]*)
+              echo "::error::DEPLOY_PATH must be an absolute path without quotes"
+              exit 1
+              ;;
+          esac
+
+          if [ "$MULTI" = "true" ]; then
+            if [ ! -f "deploy/deploy.sh" ] || ! grep -q 'IMAGE_REFS_FILE' "deploy/deploy.sh"; then
+              echo "::error::Multi-image deploy needs deploy/deploy.sh from homelab-cicd-template v1.1.0 or later (supports IMAGE_REFS_FILE)"
+              exit 1
+            fi
+          fi
+
+          COMPOSE_DIR="$(dirname "$COMPOSE_FILE")"
+          COMPOSE_DIR="${COMPOSE_DIR#./}"
+          COMPOSE_FILE_NAME="$(basename "$COMPOSE_FILE")"
+          DEPLOY_FILE_PATHS=()
+          while IFS= read -r DEPLOY_FILE_LINE || [ -n "$DEPLOY_FILE_LINE" ]; do
+            DEPLOY_FILE="$(printf '%s' "$DEPLOY_FILE_LINE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            DEPLOY_FILE="${DEPLOY_FILE#./}"
+            if [ -z "$DEPLOY_FILE" ]; then
+              continue
+            fi
+            case "$DEPLOY_FILE" in
+              /*|*\'*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must be a relative path without quotes."
+                exit 1
+                ;;
+            esac
+            case "/${DEPLOY_FILE}/" in
+              */../*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must not contain '..' segments."
+                exit 1
+                ;;
+              *//*|*/./*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must be a canonical path (no empty or '.' segments)."
+                exit 1
+                ;;
+            esac
+            if [ ! -f "$DEPLOY_FILE" ]; then
+              echo "::error::deploy_files entry '${DEPLOY_FILE}' does not exist in the repository."
+              exit 1
+            fi
+            if [ "$COMPOSE_DIR" != "." ] && [[ "$DEPLOY_FILE" != "${COMPOSE_DIR}/"* ]]; then
+              echo "::error::deploy_files entry '${DEPLOY_FILE}' must be inside the compose file directory '${COMPOSE_DIR}'."
+              exit 1
+            fi
+            if [ "$COMPOSE_DIR" = "." ]; then
+              RELATIVE_PATH="$DEPLOY_FILE"
+            else
+              RELATIVE_PATH="${DEPLOY_FILE#"${COMPOSE_DIR}/"}"
+            fi
+            case "$RELATIVE_PATH" in
+              .env|.deployed-image|.image-refs|.deploy.lock|deploy.sh|compose.yml|"$COMPOSE_FILE_NAME")
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' targets '${RELATIVE_PATH}', which the deploy manages itself (.env, .deployed-image, .image-refs, .deploy.lock, deploy.sh and the compose file); choose another path."
+                exit 1
+                ;;
+            esac
+            DEPLOY_FILE_PATHS+=("$DEPLOY_FILE")
+          done <<< "$DEPLOY_FILES"
+
+          DEPLOY_FILES_SHA=""
+          if [ "${#DEPLOY_FILE_PATHS[@]}" -gt 0 ]; then
+            DEPLOY_FILES_SHA="$(
+              for DEPLOY_FILE in "${DEPLOY_FILE_PATHS[@]}"; do
+                if [ "$COMPOSE_DIR" = "." ]; then
+                  RELATIVE_PATH="$DEPLOY_FILE"
+                else
+                  RELATIVE_PATH="${DEPLOY_FILE#"${COMPOSE_DIR}/"}"
+                fi
+                printf '%s\t%s\n' "$RELATIVE_PATH" "$DEPLOY_FILE"
+              done | LC_ALL=C sort | while IFS=$'\t' read -r RELATIVE_PATH DEPLOY_FILE; do
+                printf '%s\0%s\n' "$RELATIVE_PATH" "$(sha256sum "$DEPLOY_FILE" | cut -d ' ' -f 1)"
+              done | sha256sum | cut -d ' ' -f 1
+            )"
+          fi
+
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           trap 'rm -f ~/.ssh/deploy_key' EXIT
           printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
@@ -670,16 +1295,30 @@ jobs:
           ssh $SSH_OPTS "$REMOTE" "mkdir -p '${DEPLOY_PATH}'"
           scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS "$COMPOSE_FILE" "${REMOTE}:${DEPLOY_PATH}/compose.yml"
 
+          printf '%s\n' "$IMAGE_REFS" > .image-refs
+          scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS ".image-refs" "${REMOTE}:${DEPLOY_PATH}/.image-refs"
+
+          for DEPLOY_FILE in "${DEPLOY_FILE_PATHS[@]}"; do
+            if [ "$COMPOSE_DIR" = "." ]; then
+              RELATIVE_PATH="$DEPLOY_FILE"
+            else
+              RELATIVE_PATH="${DEPLOY_FILE#"${COMPOSE_DIR}/"}"
+            fi
+            REMOTE_DIR="$(dirname "$RELATIVE_PATH")"
+            ssh $SSH_OPTS "$REMOTE" "mkdir -p '${DEPLOY_PATH}/${REMOTE_DIR}'"
+            scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS "$DEPLOY_FILE" "${REMOTE}:${DEPLOY_PATH}/${RELATIVE_PATH}"
+          done
+
           printf '%s' "$REGISTRY_PASSWORD" | ssh $SSH_OPTS "$REMOTE" \
             "docker login '${REGISTRY}' -u '${REGISTRY_USERNAME}' --password-stdin"
 
           if [ -f "deploy/deploy.sh" ]; then
             scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS "deploy/deploy.sh" "${REMOTE}:${DEPLOY_PATH}/deploy.sh"
             ssh $SSH_OPTS "$REMOTE" \
-              "chmod +x '${DEPLOY_PATH}/deploy.sh' && APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' IMAGE_REF='${IMAGE_REF}' DEPLOY_PATH='${DEPLOY_PATH}' '${DEPLOY_PATH}/deploy.sh'"
+              "chmod +x '${DEPLOY_PATH}/deploy.sh' && APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' IMAGE_REFS_FILE='${DEPLOY_PATH}/.image-refs' IMAGE_REF='${IMAGE_REF}' DEPLOY_FILES_SHA='${DEPLOY_FILES_SHA}' WAIT_TIMEOUT='${DEPLOY_WAIT_TIMEOUT}' DEPLOY_PATH='${DEPLOY_PATH}' '${DEPLOY_PATH}/deploy.sh'"
           else
             ssh $SSH_OPTS "$REMOTE" \
-              "cd '${DEPLOY_PATH}' && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' docker compose pull && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' docker compose up -d --remove-orphans --wait --wait-timeout 60"
+              "cd '${DEPLOY_PATH}' && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' DEPLOY_FILES_SHA='${DEPLOY_FILES_SHA}' docker compose pull && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' DEPLOY_FILES_SHA='${DEPLOY_FILES_SHA}' docker compose up -d --remove-orphans --wait --wait-timeout ${DEPLOY_WAIT_TIMEOUT}"
           fi
 
           if [ -n "$SMOKE_TEST_BASE_URL" ]; then
@@ -688,20 +1327,33 @@ jobs:
             curl --fail --silent --show-error --retry 5 --retry-delay 3 "$URL"
           fi
 
-          echo "### Deployed to ${TARGET_ENV}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Image:** \`${IMAGE_REF}\`" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Deployed to ${TARGET_ENV}"
+            if [ "$MULTI" = "true" ]; then
+              while IFS= read -r REF_LINE; do
+                if [ -n "$REF_LINE" ]; then
+                  echo "- **${REF_LINE%%=*}:** \`${REF_LINE#*=}\`"
+                fi
+              done <<< "$IMAGE_REFS"
+            else
+              echo "- **Image:** \`${IMAGE_REF}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ============================================================================
-  # Stage 4: Promote to TEST (auto on main / v* tags after Dev passes)
+  # Stage 7: Promote to TEST (auto on main / v* tags after Dev passes)
   # ============================================================================
   deploy-test:
     name: Promote to Test
-    needs: [build-and-scan, deploy-dev]
+    needs: [plan, collect, deploy-dev]
     if: >-
       inputs.enable_deploy &&
       github.event_name != 'pull_request' &&
-      needs.build-and-scan.outputs.promote_test == 'true'
+      needs.plan.outputs.promote_test == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-${{ github.repository }}-${{ inputs.test_environment }}
+      cancel-in-progress: false
     environment:
       name: ${{ inputs.test_environment }}
       url: ${{ vars.APP_URL }}
@@ -715,8 +1367,12 @@ jobs:
         shell: bash
         env:
           TARGET_ENV: ${{ inputs.test_environment }}
-          IMAGE_REF: ${{ needs.build-and-scan.outputs.image_ref }}
-          APP_VERSION: ${{ needs.build-and-scan.outputs.app_version }}
+          IMAGE_REFS: ${{ needs.collect.outputs.image_refs }}
+          IMAGE_REF: ${{ needs.collect.outputs.image_ref }}
+          APP_VERSION: ${{ needs.plan.outputs.app_version }}
+          MULTI: ${{ needs.plan.outputs.multi }}
+          DEPLOY_FILES: ${{ inputs.deploy_files }}
+          DEPLOY_WAIT_TIMEOUT: ${{ inputs.deploy_wait_timeout }}
           REGISTRY: ${{ inputs.registry }}
           REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME || github.actor }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD || github.token }}
@@ -736,6 +1392,84 @@ jobs:
             exit 0
           fi
 
+          case "$DEPLOY_PATH" in
+            *\'*|[!/]*)
+              echo "::error::DEPLOY_PATH must be an absolute path without quotes"
+              exit 1
+              ;;
+          esac
+
+          if [ "$MULTI" = "true" ]; then
+            if [ ! -f "deploy/deploy.sh" ] || ! grep -q 'IMAGE_REFS_FILE' "deploy/deploy.sh"; then
+              echo "::error::Multi-image deploy needs deploy/deploy.sh from homelab-cicd-template v1.1.0 or later (supports IMAGE_REFS_FILE)"
+              exit 1
+            fi
+          fi
+
+          COMPOSE_DIR="$(dirname "$COMPOSE_FILE")"
+          COMPOSE_DIR="${COMPOSE_DIR#./}"
+          COMPOSE_FILE_NAME="$(basename "$COMPOSE_FILE")"
+          DEPLOY_FILE_PATHS=()
+          while IFS= read -r DEPLOY_FILE_LINE || [ -n "$DEPLOY_FILE_LINE" ]; do
+            DEPLOY_FILE="$(printf '%s' "$DEPLOY_FILE_LINE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            DEPLOY_FILE="${DEPLOY_FILE#./}"
+            if [ -z "$DEPLOY_FILE" ]; then
+              continue
+            fi
+            case "$DEPLOY_FILE" in
+              /*|*\'*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must be a relative path without quotes."
+                exit 1
+                ;;
+            esac
+            case "/${DEPLOY_FILE}/" in
+              */../*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must not contain '..' segments."
+                exit 1
+                ;;
+              *//*|*/./*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must be a canonical path (no empty or '.' segments)."
+                exit 1
+                ;;
+            esac
+            if [ ! -f "$DEPLOY_FILE" ]; then
+              echo "::error::deploy_files entry '${DEPLOY_FILE}' does not exist in the repository."
+              exit 1
+            fi
+            if [ "$COMPOSE_DIR" != "." ] && [[ "$DEPLOY_FILE" != "${COMPOSE_DIR}/"* ]]; then
+              echo "::error::deploy_files entry '${DEPLOY_FILE}' must be inside the compose file directory '${COMPOSE_DIR}'."
+              exit 1
+            fi
+            if [ "$COMPOSE_DIR" = "." ]; then
+              RELATIVE_PATH="$DEPLOY_FILE"
+            else
+              RELATIVE_PATH="${DEPLOY_FILE#"${COMPOSE_DIR}/"}"
+            fi
+            case "$RELATIVE_PATH" in
+              .env|.deployed-image|.image-refs|.deploy.lock|deploy.sh|compose.yml|"$COMPOSE_FILE_NAME")
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' targets '${RELATIVE_PATH}', which the deploy manages itself (.env, .deployed-image, .image-refs, .deploy.lock, deploy.sh and the compose file); choose another path."
+                exit 1
+                ;;
+            esac
+            DEPLOY_FILE_PATHS+=("$DEPLOY_FILE")
+          done <<< "$DEPLOY_FILES"
+
+          DEPLOY_FILES_SHA=""
+          if [ "${#DEPLOY_FILE_PATHS[@]}" -gt 0 ]; then
+            DEPLOY_FILES_SHA="$(
+              for DEPLOY_FILE in "${DEPLOY_FILE_PATHS[@]}"; do
+                if [ "$COMPOSE_DIR" = "." ]; then
+                  RELATIVE_PATH="$DEPLOY_FILE"
+                else
+                  RELATIVE_PATH="${DEPLOY_FILE#"${COMPOSE_DIR}/"}"
+                fi
+                printf '%s\t%s\n' "$RELATIVE_PATH" "$DEPLOY_FILE"
+              done | LC_ALL=C sort | while IFS=$'\t' read -r RELATIVE_PATH DEPLOY_FILE; do
+                printf '%s\0%s\n' "$RELATIVE_PATH" "$(sha256sum "$DEPLOY_FILE" | cut -d ' ' -f 1)"
+              done | sha256sum | cut -d ' ' -f 1
+            )"
+          fi
+
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           trap 'rm -f ~/.ssh/deploy_key' EXIT
           printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
@@ -754,16 +1488,30 @@ jobs:
           ssh $SSH_OPTS "$REMOTE" "mkdir -p '${DEPLOY_PATH}'"
           scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS "$COMPOSE_FILE" "${REMOTE}:${DEPLOY_PATH}/compose.yml"
 
+          printf '%s\n' "$IMAGE_REFS" > .image-refs
+          scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS ".image-refs" "${REMOTE}:${DEPLOY_PATH}/.image-refs"
+
+          for DEPLOY_FILE in "${DEPLOY_FILE_PATHS[@]}"; do
+            if [ "$COMPOSE_DIR" = "." ]; then
+              RELATIVE_PATH="$DEPLOY_FILE"
+            else
+              RELATIVE_PATH="${DEPLOY_FILE#"${COMPOSE_DIR}/"}"
+            fi
+            REMOTE_DIR="$(dirname "$RELATIVE_PATH")"
+            ssh $SSH_OPTS "$REMOTE" "mkdir -p '${DEPLOY_PATH}/${REMOTE_DIR}'"
+            scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS "$DEPLOY_FILE" "${REMOTE}:${DEPLOY_PATH}/${RELATIVE_PATH}"
+          done
+
           printf '%s' "$REGISTRY_PASSWORD" | ssh $SSH_OPTS "$REMOTE" \
             "docker login '${REGISTRY}' -u '${REGISTRY_USERNAME}' --password-stdin"
 
           if [ -f "deploy/deploy.sh" ]; then
             scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS "deploy/deploy.sh" "${REMOTE}:${DEPLOY_PATH}/deploy.sh"
             ssh $SSH_OPTS "$REMOTE" \
-              "chmod +x '${DEPLOY_PATH}/deploy.sh' && APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' IMAGE_REF='${IMAGE_REF}' DEPLOY_PATH='${DEPLOY_PATH}' '${DEPLOY_PATH}/deploy.sh'"
+              "chmod +x '${DEPLOY_PATH}/deploy.sh' && APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' IMAGE_REFS_FILE='${DEPLOY_PATH}/.image-refs' IMAGE_REF='${IMAGE_REF}' DEPLOY_FILES_SHA='${DEPLOY_FILES_SHA}' WAIT_TIMEOUT='${DEPLOY_WAIT_TIMEOUT}' DEPLOY_PATH='${DEPLOY_PATH}' '${DEPLOY_PATH}/deploy.sh'"
           else
             ssh $SSH_OPTS "$REMOTE" \
-              "cd '${DEPLOY_PATH}' && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' docker compose pull && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' docker compose up -d --remove-orphans --wait --wait-timeout 60"
+              "cd '${DEPLOY_PATH}' && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' DEPLOY_FILES_SHA='${DEPLOY_FILES_SHA}' docker compose pull && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' DEPLOY_FILES_SHA='${DEPLOY_FILES_SHA}' docker compose up -d --remove-orphans --wait --wait-timeout ${DEPLOY_WAIT_TIMEOUT}"
           fi
 
           if [ -n "$SMOKE_TEST_BASE_URL" ]; then
@@ -772,20 +1520,30 @@ jobs:
             curl --fail --silent --show-error --retry 5 --retry-delay 3 "$URL"
           fi
 
-          echo "### Promoted to ${TARGET_ENV}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Image:** \`${IMAGE_REF}\`" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Promoted to ${TARGET_ENV}"
+            if [ "$MULTI" = "true" ]; then
+              while IFS= read -r REF_LINE; do
+                if [ -n "$REF_LINE" ]; then
+                  echo "- **${REF_LINE%%=*}:** \`${REF_LINE#*=}\`"
+                fi
+              done <<< "$IMAGE_REFS"
+            else
+              echo "- **Image:** \`${IMAGE_REF}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # ============================================================================
-  # Stage 4b: On-Demand Active Pen Test (OWASP ZAP Full Scan against TEST only)
+  # Stage 8: On-Demand Active Pen Test (OWASP ZAP Full Scan against TEST only)
   # ============================================================================
   dast-full-test:
     name: Active Pen Test (ZAP Full on Test)
-    needs: [build-and-scan, deploy-test]
+    needs: [plan, collect, deploy-test]
     if: >-
-      always() &&
+      !cancelled() &&
       inputs.run_full_pentest &&
       github.event_name != 'pull_request' &&
-      needs.build-and-scan.result == 'success' &&
+      needs.collect.result == 'success' &&
       (needs.deploy-test.result == 'success' || needs.deploy-test.result == 'skipped')
     runs-on: ubuntu-latest
     environment:
@@ -810,7 +1568,8 @@ jobs:
         shell: bash
         env:
           TARGET_URL: ${{ vars.SMOKE_TEST_BASE_URL || vars.APP_URL }}
-          IMAGE_REF: ${{ needs.build-and-scan.outputs.image_ref }}
+          IMAGE_REF: ${{ needs.collect.outputs.image_ref }}
+          MULTI: ${{ needs.plan.outputs.multi }}
           DAST_PORT: ${{ inputs.dast_port }}
           HEALTHCHECK_PATH: ${{ inputs.healthcheck_path }}
           ZAP_RULES_FILE: ${{ inputs.dast_rules_file }}
@@ -825,6 +1584,10 @@ jobs:
           trap cleanup EXIT
 
           SCAN_URL="$TARGET_URL"
+          if [ -z "$SCAN_URL" ] && [ "$MULTI" = "true" ]; then
+            echo "::error::Multi-image apps need a deployed test URL for the full active pen test. Set the SMOKE_TEST_BASE_URL or APP_URL variable on the test environment (the ephemeral single-container fallback applies to single-image apps only)."
+            exit 1
+          fi
           if [ -z "$SCAN_URL" ]; then
             echo "No remote test URL configured; booting immutable image ${IMAGE_REF} ephemerally for full active pen test."
             docker run -d --name dast-full-target \
@@ -890,6 +1653,7 @@ jobs:
         with:
           name: owasp-zap-full-pentest-report
           path: zap-full-reports/zap-full-report.*
+          overwrite: true
           retention-days: 30
 
       - name: Enforce Full Active Pen Test gate (Fail on High/Medium)
@@ -903,20 +1667,23 @@ jobs:
           exit 1
 
   # ============================================================================
-  # Stage 5: Promote to PROD (v* release tags or manual approval gate)
+  # Stage 9: Promote to PROD (v* release tags or manual approval gate)
   # ============================================================================
   deploy-prod:
     name: Release to Production
-    needs: [build-and-scan, deploy-test, dast-full-test]
+    needs: [plan, collect, deploy-test, dast-full-test]
     if: >-
-      always() &&
+      !cancelled() &&
       inputs.enable_deploy &&
       github.event_name != 'pull_request' &&
-      needs.build-and-scan.result == 'success' &&
+      needs.collect.result == 'success' &&
       needs.deploy-test.result == 'success' &&
       (needs.dast-full-test.result == 'success' || needs.dast-full-test.result == 'skipped') &&
-      needs.build-and-scan.outputs.promote_prod == 'true'
+      needs.plan.outputs.promote_prod == 'true'
     runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-${{ github.repository }}-${{ inputs.prod_environment }}
+      cancel-in-progress: false
     environment:
       name: ${{ inputs.prod_environment }}
       url: ${{ vars.APP_URL }}
@@ -930,8 +1697,12 @@ jobs:
         shell: bash
         env:
           TARGET_ENV: ${{ inputs.prod_environment }}
-          IMAGE_REF: ${{ needs.build-and-scan.outputs.image_ref }}
-          APP_VERSION: ${{ needs.build-and-scan.outputs.app_version }}
+          IMAGE_REFS: ${{ needs.collect.outputs.image_refs }}
+          IMAGE_REF: ${{ needs.collect.outputs.image_ref }}
+          APP_VERSION: ${{ needs.plan.outputs.app_version }}
+          MULTI: ${{ needs.plan.outputs.multi }}
+          DEPLOY_FILES: ${{ inputs.deploy_files }}
+          DEPLOY_WAIT_TIMEOUT: ${{ inputs.deploy_wait_timeout }}
           REGISTRY: ${{ inputs.registry }}
           REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME || github.actor }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD || github.token }}
@@ -949,6 +1720,84 @@ jobs:
             echo "### Production Deployment Skipped" >> "$GITHUB_STEP_SUMMARY"
             echo "Configure \`DEPLOY_HOST\`, \`DEPLOY_USER\`, \`DEPLOY_PATH\`, and \`SSH_PRIVATE_KEY\` in the **${TARGET_ENV}** GitHub Environment to enable automated deployment." >> "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+
+          case "$DEPLOY_PATH" in
+            *\'*|[!/]*)
+              echo "::error::DEPLOY_PATH must be an absolute path without quotes"
+              exit 1
+              ;;
+          esac
+
+          if [ "$MULTI" = "true" ]; then
+            if [ ! -f "deploy/deploy.sh" ] || ! grep -q 'IMAGE_REFS_FILE' "deploy/deploy.sh"; then
+              echo "::error::Multi-image deploy needs deploy/deploy.sh from homelab-cicd-template v1.1.0 or later (supports IMAGE_REFS_FILE)"
+              exit 1
+            fi
+          fi
+
+          COMPOSE_DIR="$(dirname "$COMPOSE_FILE")"
+          COMPOSE_DIR="${COMPOSE_DIR#./}"
+          COMPOSE_FILE_NAME="$(basename "$COMPOSE_FILE")"
+          DEPLOY_FILE_PATHS=()
+          while IFS= read -r DEPLOY_FILE_LINE || [ -n "$DEPLOY_FILE_LINE" ]; do
+            DEPLOY_FILE="$(printf '%s' "$DEPLOY_FILE_LINE" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            DEPLOY_FILE="${DEPLOY_FILE#./}"
+            if [ -z "$DEPLOY_FILE" ]; then
+              continue
+            fi
+            case "$DEPLOY_FILE" in
+              /*|*\'*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must be a relative path without quotes."
+                exit 1
+                ;;
+            esac
+            case "/${DEPLOY_FILE}/" in
+              */../*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must not contain '..' segments."
+                exit 1
+                ;;
+              *//*|*/./*)
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' must be a canonical path (no empty or '.' segments)."
+                exit 1
+                ;;
+            esac
+            if [ ! -f "$DEPLOY_FILE" ]; then
+              echo "::error::deploy_files entry '${DEPLOY_FILE}' does not exist in the repository."
+              exit 1
+            fi
+            if [ "$COMPOSE_DIR" != "." ] && [[ "$DEPLOY_FILE" != "${COMPOSE_DIR}/"* ]]; then
+              echo "::error::deploy_files entry '${DEPLOY_FILE}' must be inside the compose file directory '${COMPOSE_DIR}'."
+              exit 1
+            fi
+            if [ "$COMPOSE_DIR" = "." ]; then
+              RELATIVE_PATH="$DEPLOY_FILE"
+            else
+              RELATIVE_PATH="${DEPLOY_FILE#"${COMPOSE_DIR}/"}"
+            fi
+            case "$RELATIVE_PATH" in
+              .env|.deployed-image|.image-refs|.deploy.lock|deploy.sh|compose.yml|"$COMPOSE_FILE_NAME")
+                echo "::error::deploy_files entry '${DEPLOY_FILE}' targets '${RELATIVE_PATH}', which the deploy manages itself (.env, .deployed-image, .image-refs, .deploy.lock, deploy.sh and the compose file); choose another path."
+                exit 1
+                ;;
+            esac
+            DEPLOY_FILE_PATHS+=("$DEPLOY_FILE")
+          done <<< "$DEPLOY_FILES"
+
+          DEPLOY_FILES_SHA=""
+          if [ "${#DEPLOY_FILE_PATHS[@]}" -gt 0 ]; then
+            DEPLOY_FILES_SHA="$(
+              for DEPLOY_FILE in "${DEPLOY_FILE_PATHS[@]}"; do
+                if [ "$COMPOSE_DIR" = "." ]; then
+                  RELATIVE_PATH="$DEPLOY_FILE"
+                else
+                  RELATIVE_PATH="${DEPLOY_FILE#"${COMPOSE_DIR}/"}"
+                fi
+                printf '%s\t%s\n' "$RELATIVE_PATH" "$DEPLOY_FILE"
+              done | LC_ALL=C sort | while IFS=$'\t' read -r RELATIVE_PATH DEPLOY_FILE; do
+                printf '%s\0%s\n' "$RELATIVE_PATH" "$(sha256sum "$DEPLOY_FILE" | cut -d ' ' -f 1)"
+              done | sha256sum | cut -d ' ' -f 1
+            )"
           fi
 
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
@@ -969,16 +1818,30 @@ jobs:
           ssh $SSH_OPTS "$REMOTE" "mkdir -p '${DEPLOY_PATH}'"
           scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS "$COMPOSE_FILE" "${REMOTE}:${DEPLOY_PATH}/compose.yml"
 
+          printf '%s\n' "$IMAGE_REFS" > .image-refs
+          scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS ".image-refs" "${REMOTE}:${DEPLOY_PATH}/.image-refs"
+
+          for DEPLOY_FILE in "${DEPLOY_FILE_PATHS[@]}"; do
+            if [ "$COMPOSE_DIR" = "." ]; then
+              RELATIVE_PATH="$DEPLOY_FILE"
+            else
+              RELATIVE_PATH="${DEPLOY_FILE#"${COMPOSE_DIR}/"}"
+            fi
+            REMOTE_DIR="$(dirname "$RELATIVE_PATH")"
+            ssh $SSH_OPTS "$REMOTE" "mkdir -p '${DEPLOY_PATH}/${REMOTE_DIR}'"
+            scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS "$DEPLOY_FILE" "${REMOTE}:${DEPLOY_PATH}/${RELATIVE_PATH}"
+          done
+
           printf '%s' "$REGISTRY_PASSWORD" | ssh $SSH_OPTS "$REMOTE" \
             "docker login '${REGISTRY}' -u '${REGISTRY_USERNAME}' --password-stdin"
 
           if [ -f "deploy/deploy.sh" ]; then
             scp -i ~/.ssh/deploy_key -P "${DEPLOY_PORT}" $STRICT_OPTS "deploy/deploy.sh" "${REMOTE}:${DEPLOY_PATH}/deploy.sh"
             ssh $SSH_OPTS "$REMOTE" \
-              "chmod +x '${DEPLOY_PATH}/deploy.sh' && APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' IMAGE_REF='${IMAGE_REF}' DEPLOY_PATH='${DEPLOY_PATH}' '${DEPLOY_PATH}/deploy.sh'"
+              "chmod +x '${DEPLOY_PATH}/deploy.sh' && APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' IMAGE_REFS_FILE='${DEPLOY_PATH}/.image-refs' IMAGE_REF='${IMAGE_REF}' DEPLOY_FILES_SHA='${DEPLOY_FILES_SHA}' WAIT_TIMEOUT='${DEPLOY_WAIT_TIMEOUT}' DEPLOY_PATH='${DEPLOY_PATH}' '${DEPLOY_PATH}/deploy.sh'"
           else
             ssh $SSH_OPTS "$REMOTE" \
-              "cd '${DEPLOY_PATH}' && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' docker compose pull && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' docker compose up -d --remove-orphans --wait --wait-timeout 60"
+              "cd '${DEPLOY_PATH}' && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' DEPLOY_FILES_SHA='${DEPLOY_FILES_SHA}' docker compose pull && IMAGE_REF='${IMAGE_REF}' APP_ENV='${TARGET_ENV}' APP_VERSION='${APP_VERSION}' DEPLOY_FILES_SHA='${DEPLOY_FILES_SHA}' docker compose up -d --remove-orphans --wait --wait-timeout ${DEPLOY_WAIT_TIMEOUT}"
           fi
 
           if [ -n "$SMOKE_TEST_BASE_URL" ]; then
@@ -987,18 +1850,40 @@ jobs:
             curl --fail --silent --show-error --retry 5 --retry-delay 3 "$URL"
           fi
 
-          echo "### Released to ${TARGET_ENV}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Image:** \`${IMAGE_REF}\`" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Released to ${TARGET_ENV}"
+            if [ "$MULTI" = "true" ]; then
+              while IFS= read -r REF_LINE; do
+                if [ -n "$REF_LINE" ]; then
+                  echo "- **${REF_LINE%%=*}:** \`${REF_LINE#*=}\`"
+                fi
+              done <<< "$IMAGE_REFS"
+            else
+              echo "- **Image:** \`${IMAGE_REF}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GitHub Release notes for version tag
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
-          IMAGE_REF: ${{ needs.build-and-scan.outputs.image_ref }}
+          IMAGE_REFS: ${{ needs.collect.outputs.image_refs }}
+          IMAGE_REF: ${{ needs.collect.outputs.image_ref }}
+          MULTI: ${{ needs.plan.outputs.multi }}
         run: |
           if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            if [ "$MULTI" = "true" ]; then
+              RELEASE_NOTES="Container images (immutable digests):"
+              while IFS= read -r REF_LINE; do
+                if [ -n "$REF_LINE" ]; then
+                  RELEASE_NOTES="${RELEASE_NOTES}"$'\n'"- \`${REF_LINE#*=}\`"
+                fi
+              done <<< "$IMAGE_REFS"
+            else
+              RELEASE_NOTES="Container image (immutable digest): \`${IMAGE_REF}\`"
+            fi
             gh release create "$TAG_NAME" \
               --generate-notes \
-              --notes "Container image (immutable digest): \`${IMAGE_REF}\`"
+              --notes "$RELEASE_NOTES"
           fi

@@ -58,6 +58,19 @@ jobs:
       test_command: ""                    # Optional runner test command (e.g. "npm test" or "pytest")
       compose_file: "compose.yml"
 
+      # --- Multi-image apps (optional; leave all of these out for a single-image app) ---
+      # Documented in README.md ("Multi-image apps"). Uncomment and edit; needs the current deploy/deploy.sh.
+      # images: |
+      #   [
+      #     {"name": "api", "context": "./api", "test_target": "test"},
+      #     {"name": "web", "context": "./web", "build_args": "API_URL=http://api:8000"}
+      #   ]
+      # deploy_files: |
+      #   deploy/nginx.conf
+      # dast_url: "http://127.0.0.1:8080"   # front door of the stack, scanned by ZAP
+      # ci_env_file: "ci.env"               # non-secret values for ${VAR:?} in compose.yml (any app)
+      # deploy_wait_timeout: "120"          # seconds to wait for healthy services (default 60), e.g. JVM or .NET
+
       # --- Security, Pen Testing (SAST/DAST) & Architecture Governance Gates ---
       trivy_severity: "HIGH,CRITICAL"
       trivy_ignore_unfixed: true
@@ -73,4 +86,6 @@ jobs:
       enable_deploy: true
       target_environment: ${{ inputs.target_environment != '' && inputs.target_environment || 'auto' }}
       healthcheck_path: "/healthz"
+    # `secrets: inherit` also passes an optional BUILD_SECRETS secret (one id=value per line, read in the
+    # Dockerfile with RUN --mount=type=secret,id=<id>) to every image build. See the README.
     secrets: inherit
