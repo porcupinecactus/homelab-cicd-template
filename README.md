@@ -177,7 +177,6 @@ Set it as a repository or environment secret named `BUILD_SECRETS`; a caller wit
 - The host needs a Docker Compose v2 that supports `up --wait --wait-timeout` and `service_completed_successfully` under `--wait`; this was verified on Compose v5.5.1 only.
 - Scan images and digest files travel as workflow artifacts with a one-day retention, so "Re-run failed jobs" after a day fails at the artifact download; push again instead. Scan-image artifacts also count against the Actions artifact quota; each image's size in MiB is written to the `build-and-scan` step summary (`Scan image <name>: <n> MiB`).
 - The no-`deploy.sh` fallback (a repo without `deploy/deploy.sh`) does not persist `DEPLOY_FILES_SHA` to the host `.env`, so a manual `docker compose up` on such a host sees an empty hash and recreates the labelled services once.
-- **Version.** These changes are proposed as `v1.1.0` (moving `v1`); that tag does not exist until it is released, although the `deploy.sh` error message already says "v1.1.0 or later".
 
 Self-tests: `.github/workflows/self-test-single.yml` and `.github/workflows/self-test-multi.yml` call the workflow by local path, one call per file.
 

@@ -1,6 +1,6 @@
 # ADR-0001: Multi-Image (Multi-Service) Support in the Reusable Pipeline
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-06
 - **Architecture Gate:** Gate 5 (Operations & Change Mgmt)
 - **Deciders:** Executive Sponsor (PM) & Lead Architect
@@ -159,7 +159,7 @@ A rollback restores `APP_VERSION` in `.env` as well as the image set, so a manua
 version that is running; `DEPLOY_FILES_SHA` is not restored. A failed deploy that does not roll back (no valid previous set,
 or an unchanged set) leaves the new `APP_VERSION` in `.env`. A previous `APP_VERSION` outside the allow-list is not restored.
 
-**Versioning.** Backward compatible: proposed as `v1.1.0`, moving `v1`.
+**Versioning.** Backward compatible: released as `v1.1.0`, moving `v1`.
 
 ## Consequences
 - New check names appear (`Build & Scan Image (<name>)`, `DAST (OWASP ZAP Baseline)`, `Publish Image (<name>)`,
